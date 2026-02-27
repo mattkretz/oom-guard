@@ -17,6 +17,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <string_view>
 
 namespace stdx = std::experimental;
 namespace fs = std::filesystem;
@@ -57,33 +58,38 @@ operator new(std::size_t n)
 }
 
 void
-operator delete(void*) {}
+operator delete(void*) noexcept {}
 
 void
-operator delete[](void*) {}
+operator delete[](void*) noexcept {}
 
 void
-operator delete(void*, std::size_t) {}
+operator delete(void*, std::size_t) noexcept {}
 
 void
-operator delete[](void*, std::size_t) {}
+operator delete[](void*, std::size_t) noexcept {}
 
-std::optional<unsigned short>
-string_to_ushort(const char* s, const int size) noexcept
+[[gnu::noipa]]
+std::optional<unsigned>
+string_to_uint(const char* s, const int size) noexcept
 {
-  assert(size <= 8);
+  assert(size <= 10); // 32-bit uint has max 10 digits
   if (size <= 0)
     return 0;
 
-  alignas(16) char name[9] = "00000000";
-  std::memcpy(name + 8 - size, s, size);
-  simd<char, 8> c(name, stdx::overaligned<16>);
-  where(c == ' ', c) = '0';
-  if (any_of(c < '0' or c > '9'))
+  alignas(16) char name[13] = "000000000000";
+  std::memcpy(name + 12 - size, s, size);
+  simd<char, 8> c0(name, stdx::overaligned<16>);
+  simd<char, 4> c1(name + 8, stdx::overaligned<8>);
+  where(c0 == ' ', c0) = '0';
+  where(c1 == ' ', c1) = '0';
+  if (any_of(c0 < '0' or c0 > '9') or any_of(c1 < '0' or c1 > '9'))
     return std::nullopt;
 
-  return reduce(stdx::static_simd_cast<simd<unsigned short, 8>>(c - '0')
-                  * dec_digits<unsigned short, 8>);
+  return reduce(stdx::static_simd_cast<simd<unsigned short, 4>>(c1 - '0')
+                  * dec_digits<unsigned short, 4>)
+           + reduce(stdx::static_simd_cast<simd<unsigned short, 8>>(c0 - '0')
+                      * dec_digits<unsigned short, 8>) * 10000u;
 }
 
 class inner_memory_scope
@@ -99,11 +105,21 @@ public:
   { s_memory_ptr = &s_outer_memory; }
 };
 
+template <int N>
+  int
+  string_to_int(std::string_view s)
+  {
+    assert(s.size() == N + 3);
+    simd<char, N> characters(s.data(), stdx::overaligned<16>);
+    const auto digits = stdx::simd_cast<simd<int, N>>(characters - '0');
+    return reduce(digits * dec_digits<int, N>);
+  }
+
 int
 main()
 {
-  std::printf("oom-guard 0.3\n"
-              "Copyright © 2023-2024 GSI Helmholtzzentrum fuer Schwerionenforschung GmbH\n"
+  std::printf("oom-guard 0.4\n"
+              "Copyright © 2023-2026 GSI Helmholtzzentrum fuer Schwerionenforschung GmbH\n"
               "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
               "This is free software: you are free to change and redistribute it.\n"
               "There is NO WARRANTY, to the extent permitted by law.\n\n"
@@ -123,78 +139,52 @@ main()
       auto sleep_time = 1000ms;
 
       std::ifstream meminfo("/proc/meminfo");
-      meminfo.seekg(4 * 16 + 8);
-      alignas(16) char buf[16] = {};
-      meminfo.read(buf, 8);
-      simd<char, 8> characters(buf, stdx::overaligned<8>);
-      where(characters == ' ', characters) = '0';
-      const auto digits = std::bit_cast<simd<short, 5>>(
-                            stdx::simd_cast<simd<short, 8>>(characters - '0'));
-      const int avail = reduce(digits * dec_digits<short, 5>);
+      alignas(16) char buf[128] = {};
+      do { meminfo >> buf; } while (std::string_view(buf) != "MemAvailable:");
+      meminfo >> buf;
+      const std::string_view avail_in_kb(buf);
+      int avail = 0; // in MB (truncated)
+      switch (avail_in_kb.size())
+      {
+        case 10: avail = string_to_int<7>(avail_in_kb); break;
+        case 9: avail = string_to_int<6>(avail_in_kb); break;
+        case 8: avail = string_to_int<5>(avail_in_kb); break;
+        case 7: avail = string_to_int<4>(avail_in_kb); break;
+        case 6: avail = string_to_int<3>(avail_in_kb); break;
+        case 5: avail = string_to_int<2>(avail_in_kb); break;
+        case 4: avail = string_to_int<1>(avail_in_kb); break;
+      }
 
-      const fs::path proc("/proc");
-      if (avail < 750)
+      if (avail < 4000)
         {
-          system("/usr/bin/killall cc1plus");
+          const fs::path proc("/proc");
           int max = 0;
-          pid_t pid = -1;
           char cmdline_path[128];
           for(const auto& dir : fs::directory_iterator(proc))
             {
               inner_memory_scope _;
               if (not dir.is_directory())
                 continue;
-              const fs::directory_entry oom_score_adj(dir.path() / "oom_score_adj");
-              if (not oom_score_adj.exists())
+              const fs::directory_entry cmdline_ent(dir.path() / "cmdline");
+              if (not cmdline_ent.exists())
                 continue;
-              std::ifstream file(oom_score_adj.path());
-              file.read(buf, 8);
-              if (buf[0] == '-' or buf[0] == '0')
-                continue;
-              const auto oom_value = string_to_ushort(buf, file.gcount() - 1);
-              if (not oom_value)
-                continue;
-              const int value = oom_value.value();
-              if (value > 200) // kill unconditionally
-                {
-                  const std::string& filename = dir.path().filename().string();
-                  if (filename.size() > 8)
-                    continue;
-                  const auto pid_value = string_to_ushort(filename.c_str(), filename.size());
-                  if (not pid_value)
-                    continue;
-                  kill(pid_value.value(), SIGTERM);
-                  char cmdline[256];
-                  std::ifstream(dir.path() / "cmdline") >> cmdline;
-                  std::printf("Terminating PID %d (score %d): %s\n", pid, value, cmdline);
-                }
-              else if (value > max)
-                {
-                  const std::string& filename = dir.path().filename().string();
-                  if (filename.size() > 8)
-                    continue;
-                  const auto pid_value = string_to_ushort(filename.c_str(), filename.size());
-                  if (not pid_value)
-                    continue;
-                  max = value;
-                  pid = pid_value.value();
-                  const auto cmdline_string = (dir.path() / "cmdline").string();
-                  if (cmdline_string.size() >= sizeof(cmdline_path))
-                    continue;
-                  std::strcpy(cmdline_path, cmdline_string.c_str());
-                }
-            }
-          if (max > 0)
-            {
-              kill(pid, SIGTERM);
               char cmdline[256];
-              std::ifstream(cmdline_path) >> cmdline;
-              std::printf("Terminating PID %d (score %d): %s\n", pid, max, cmdline);
+              std::ifstream file(cmdline_ent.path());
+              file >> cmdline;
+              if (nullptr == std::strstr(cmdline, "cc1plus"))
+                continue;
+              // kill unconditionally
+              const std::string& filename = dir.path().filename().string();
+              if (filename.size() > 10)
+                continue;
+              const auto pid_value = string_to_uint(filename.c_str(), filename.size());
+              if (not pid_value)
+                continue;
+              const pid_t pid = pid_value.value();
               //kill(pid, SIGKILL);
+              std::printf("Terminating PID %d: %s\n", pid, cmdline);
+              break;
             }
-          else
-            std::printf("Found nothing to kill\n");
-          system("/usr/bin/akonadictl stop");
 
           // reduce sleep time, a process might be in the process of allocating the remaining memory
           sleep_time = 5ms;
